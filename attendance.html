@@ -14,7 +14,7 @@
     };
   </script>
   
-  <script src="./assets/api.js?v=20261102a"></script>
+  <script src="./assets/api.js?v=20261228a"></script>
 </head>
 <body>
   <div class="topbar"><div class="wrap"><div class="brand">
@@ -88,6 +88,7 @@ async function init(){
 
     currentProgram = res.program;
     renderProgram(currentProgram);
+    startStatusRefresh();
 
     if (res.auth && res.auth.ok){
       currentToken = auth.token;
@@ -110,7 +111,7 @@ function renderProgram(p){
     <div class="info-row"><span class="label">Mã chương trình</span><span class="value">${esc(programId)}</span></div>
     <div class="info-row"><span class="label">Chương trình</span><span class="value">${esc(p.tenChuongTrinh || '')}</span></div>
     <div class="info-row"><span class="label">Địa điểm</span><span class="value">${esc(p.diaDiem || '—')}</span></div>
-    <div class="info-row"><span class="label">Trạng thái điểm danh</span><span class="value">${esc(p.trangThaiDiemDanh || '—')}</span></div>
+    <div class="info-row"><span class="label">Trạng thái điểm danh</span><span class="value" id="attStatusValue">${esc(p.trangThaiDiemDanh || '—')}</span></div>
   `;
 }
 
@@ -304,6 +305,24 @@ function getLocationOptional(){
       { enableHighAccuracy:true, timeout:4000, maximumAge:0 }
     );
   });
+}
+
+// ===== Trạng thái điểm danh cập nhật theo giờ thực (không cần tải lại trang) =====
+let statusTimer = null;
+function startStatusRefresh(){
+  if (statusTimer) clearInterval(statusTimer);
+  statusTimer = setInterval(refreshAttendanceStatus, 30000);
+  document.addEventListener('visibilitychange', function(){ if (!document.hidden) refreshAttendanceStatus(); });
+}
+async function refreshAttendanceStatus(){
+  if (document.hidden) return;
+  try{
+    const p = await apiGet('program-status', { programId: programId, lite: '1' }, 20000);
+    if (p && p.ok){
+      const el = document.getElementById('attStatusValue');
+      if (el) el.textContent = p.trangThaiDiemDanh || '—';
+    }
+  }catch(e){ /* bỏ qua lỗi mạng tạm thời */ }
 }
 
 // ===== Gửi điểm danh =====
