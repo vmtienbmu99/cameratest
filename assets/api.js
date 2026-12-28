@@ -8,7 +8,12 @@
     return url.searchParams.get(name) || '';
   };
 
-  window.apiGet = function(action, params){
+  // ===== apiGet (JSONP) có tự thử lại + chẩn đoán kết nối =====
+  const RETRY_SAFE = ['init-register','init-attendance','program-status','check-registration','check-attendance'];
+
+  function sleepMs(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+
+  function apiGetOnce(action, params, timeoutMs){
     return new Promise(function(resolve, reject){
       if (!window.BMU_CONFIG || !window.BMU_CONFIG.API_URL || window.BMU_CONFIG.API_URL.indexOf('DAN_LINK') !== -1) {
         reject(new Error(
@@ -26,6 +31,7 @@
       params.mode = 'api';
       params.action = action;
       params.callback = callbackName;
+      params._t = Date.now(); // chống cache trình duyệt/mạng khi thử lại
 
       Object.keys(params).forEach(function(key){
         url.searchParams.set(key, params[key] == null ? '' : String(params[key]));
@@ -35,8 +41,10 @@
       const timer = setTimeout(function(){
         if (done) return;
         cleanup();
-        reject(new Error('Hết thời gian chờ khi gọi Apps Script API.'));
-      }, 60000);
+        const e = new Error('Hết thời gian chờ khi gọi Apps Script API.');
+        e.kind = 'timeout';
+        reject(e);
+      }, timeoutMs || 60000);
 
       window[callbackName] = function(data){
         if (done) return;
@@ -47,7 +55,9 @@
       script.onerror = function(){
         if (done) return;
         cleanup();
-        reject(new Error('Không gọi được Apps Script API. API_URL hiện tại: ' + window.BMU_CONFIG.API_URL));
+        const e = new Error('NETWORK');
+        e.kind = 'network';
+        reject(e);
       };
 
       function cleanup(){
@@ -60,9 +70,65 @@
       script.src = url.toString();
       document.body.appendChild(script);
     });
+  }
+
+  // Kiểm tra 1 địa chỉ có truy cập được không (không đọc nội dung, chỉ cần kết nối được)
+  function pingNoCors(url, ms){
+    return new Promise(function(resolve){
+      let finished = false;
+      const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      const t = setTimeout(function(){
+        if (finished) return;
+        finished = true;
+        if (ctrl) { try { ctrl.abort(); } catch(e){} }
+        resolve(false);
+      }, ms);
+      try {
+        fetch(url, { mode: 'no-cors', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
+          .then(function(){ if (finished) return; finished = true; clearTimeout(t); resolve(true); })
+          .catch(function(){ if (finished) return; finished = true; clearTimeout(t); resolve(false); });
+      } catch(e) { finished = true; clearTimeout(t); resolve(false); }
+    });
+  }
+
+  async function buildNetworkErrorMessage(){
+    const r = await Promise.all([
+      pingNoCors('https://www.gstatic.com/generate_204', 4000),
+      pingNoCors('https://script.google.com/', 4000),
+      pingNoCors('https://script.googleusercontent.com/', 4000)
+    ]);
+    const ok = function(v){ return v ? 'OK' : 'KHÔNG TRUY CẬP ĐƯỢC'; };
+    let now = '';
+    try { now = new Date().toLocaleString('vi-VN'); } catch(e) {}
+    const diag = '[Internet: ' + ok(r[0]) + '; script.google.com: ' + ok(r[1]) +
+                 '; script.googleusercontent.com: ' + ok(r[2]) + (now ? '; Giờ trên máy: ' + now : '') + ']';
+    let hint;
+    if (!r[0]) {
+      hint = 'Điện thoại đang không có Internet ổn định. Hãy bật lại Wi-Fi/4G rồi tải lại trang.';
+    } else if (!r[1] || !r[2]) {
+      hint = 'Mạng hoặc thiết bị đang chặn dịch vụ Google Apps Script (thường do VPN, Private DNS, ứng dụng chặn quảng cáo hoặc tường lửa Wi-Fi). Hãy tắt VPN/DNS riêng/chặn quảng cáo hoặc chuyển sang 4G rồi tải lại trang.';
+    } else {
+      hint = 'Máy chủ có thể đang quá tải hoặc ngày giờ trên máy bị sai. Hãy bật "Ngày & giờ tự động" rồi tải lại trang sau ít phút.';
+    }
+    return 'Không kết nối được tới máy chủ điểm danh. ' + hint + ' ' + diag;
+  }
+
+  window.apiGet = async function(action, params, timeoutMs){
+    const attempts = RETRY_SAFE.indexOf(action) !== -1 ? 3 : 1; // chỉ tự thử lại các thao tác an toàn
+    for (let i = 0; i < attempts; i++){
+      try {
+        return await apiGetOnce(action, Object.assign({}, params || {}), timeoutMs);
+      } catch (e) {
+        if (e.kind !== 'network') throw e;
+        if (i < attempts - 1) { await sleepMs(i === 0 ? 800 : 2000); continue; }
+        const err = new Error(await buildNetworkErrorMessage());
+        err.kind = 'network';
+        throw err;
+      }
+    }
   };
 
-  window.apiPost = function(action, data){
+  window.apiPost = function(action, data, timeoutMs){
     return new Promise(function(resolve){
       if (!window.BMU_CONFIG || !window.BMU_CONFIG.API_URL || window.BMU_CONFIG.API_URL.indexOf('DAN_LINK') !== -1) {
         resolve({
@@ -97,17 +163,22 @@
         if (finished) return;
         cleanup();
         resolve({ok:false, timeout:true, requestId: requestId, message:'Hết thời gian chờ phản hồi từ Apps Script. RequestID: ' + requestId + '. Hãy kiểm tra sheet BACKEND_LOG trong file tổng.'});
-      }, 180000);
+      }, timeoutMs || 180000);
 
       function receiveMessage(event){
         if (finished) return;
-        cleanup();
+        // Chỉ nhận tin nhắn từ Google (bỏ qua tin nhắn của trình duyệt/extension/in-app browser)
+        const origin = String(event.origin || '');
+        if (!/(^https:\/\/script\.google\.com$)|(\.googleusercontent\.com$)|(^https:\/\/script\.googleusercontent\.com$)/.test(origin)) return;
         let res = event.data;
         try {
-          if (typeof res === 'string') res = JSON.parse(res);
-        } catch(e) {
-          res = {ok:false, message:'Không đọc được phản hồi từ Apps Script.'};
-        }
+          for (let i = 0; i < 3 && typeof res === 'string'; i++) res = JSON.parse(res);
+        } catch(e) { return; }
+        if (!res || typeof res !== 'object') return;
+        // Phải đúng requestId của lần gửi này
+        if (res.requestId && res.requestId !== requestId) return;
+        if (!res.requestId && typeof res.ok !== 'boolean') return;
+        cleanup();
         resolve(res);
       }
 
